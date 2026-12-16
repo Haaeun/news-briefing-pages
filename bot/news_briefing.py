@@ -9,6 +9,8 @@ PAGES_DIR·PAGES_URL 이 있으면 관심사별 탭 HTML 을 GitHub Pages 에 �
 """
 
 import datetime
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -53,6 +55,13 @@ RSS_FEEDS = [
 ]
 
 KAKAO_TEXT_LIMIT = 200  # 텍스트 템플릿 본문 최대 길이
+KAKAO_RETRY_WAITS = (5, 15, 30)  # 연결 실패 시 다시 시도하기 전 대기(초)
+SEND_HOUR = 7  # 밀린 예약 실행이 새벽에 보내지 않도록 하는 기준 시각(KST)
+
+
+def now_kst():
+    # Actions 러너는 UTC 라 한국 시각으로 고정
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
 
 
 # ── 뉴스 수집 ────────────────────────────────
@@ -250,10 +259,24 @@ def write_briefs(picked, fetched, today, model):
 
 
 # ── 카카오 토큰 ──────────────────────────────
+def kakao_post(url, **kwargs):
+    """연결이 안 되면 다시 시도한다. 응답 지연은 이미 전송됐을 수 있어 재시도하지 않는다."""
+    for wait in (*KAKAO_RETRY_WAITS, None):
+        try:
+            return requests.post(url, timeout=10, **kwargs)
+        except requests.ConnectionError as e:
+            if wait is None:
+                raise RuntimeError(f"카카오 접속 실패: {e}") from e
+            print(f"[경고] 카카오 접속 실패, {wait}초 후 재시도")
+            time.sleep(wait)
+        except requests.RequestException as e:
+            raise RuntimeError(f"카카오 요청 실패: {e}") from e
+
+
 def _token_request(data):
     if KAKAO_CLIENT_SECRET:
         data["client_secret"] = KAKAO_CLIENT_SECRET
-    res = requests.post("https://kauth.kakao.com/oauth/token", data=data, timeout=10)
+    res = kakao_post("https://kauth.kakao.com/oauth/token", data=data)
     if not res.ok:
         raise RuntimeError(f"카카오 토큰 요청 실패: {res.status_code} {res.text}")
     return res.json()
@@ -332,11 +355,10 @@ def send_kakao(access_token, text, link, button_title="기사 보기"):
         "link": {"web_url": link, "mobile_web_url": link},
         "button_title": button_title,
     }
-    res = requests.post(
+    res = kakao_post(
         "https://kapi.kakao.com/v2/api/talk/memo/default/send",
         headers={"Authorization": f"Bearer {access_token}"},
         data={"template_object": json.dumps(template, ensure_ascii=False)},
-        timeout=10,
     )
     if not res.ok:
         raise RuntimeError(f"카카오톡 전송 실패: {res.status_code} {res.text}")
@@ -501,28 +523,51 @@ document.querySelectorAll("input[name=tab]").forEach(function (r) {{
 """
 
 
-def publish_page(page, today):
-    """archive/날짜.html 과 index.html 을 쓰고 GitHub 에 올린다. 공개 주소를 돌려준다."""
+def push_files(message, *paths):
+    def git(*args):
+        return subprocess.run(["git", "-C", PAGES_DIR, *args], check=True)
+
+    git("add", *paths)
+    # 같은 날 다시 돌려 내용이 같으면 커밋할 게 없다
+    if subprocess.run(["git", "-C", PAGES_DIR, "diff", "--cached", "--quiet"]).returncode:
+        git("commit", "-m", message)
+    git("push")
+
+
+def publish_page(page, today, text):
+    """페이지와 발송 기록을 GitHub 에 올리고 발송 기록을 돌려준다."""
     repo = Path(PAGES_DIR)
     (repo / "archive").mkdir(exist_ok=True)
     (repo / "archive" / f"{today}.html").write_text(page, "utf-8")
     (repo / "index.html").write_text(page, "utf-8")
-
-    def git(*args):
-        subprocess.run(["git", "-C", str(repo), *args], check=True)
-
-    git("add", f"archive/{today}.html", "index.html")
-    # 같은 날 다시 돌려 내용이 같으면 커밋할 게 없다
-    if subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--quiet"]).returncode:
-        git("commit", "-m", f"briefing {today}")
-    git("push")
-    return f"{PAGES_URL}/archive/{today}.html"
+    record = {"date": today, "url": f"{PAGES_URL}/archive/{today}.html", "text": text, "sent": []}
+    write_record(record)
+    push_files(f"briefing {today}", f"archive/{today}.html", "index.html", "sent.json")
+    return record
 
 
-def send_page_briefing(token, groups, url, today, cheer=""):
+# ── 발송 기록 ────────────────────────────────
+def recipient_id(name):
+    # 공개 저장소라 이름 대신 되돌릴 수 없는 값으로 남긴다
+    return hmac.new(KAKAO_REST_KEY.encode(), name.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def read_record(today):
+    path = Path(PAGES_DIR) / "sent.json"
+    record = json.loads(path.read_text("utf-8")) if path.exists() else {}
+    return record if record.get("date") == today else None
+
+
+def write_record(record):
+    (Path(PAGES_DIR) / "sent.json").write_text(
+        json.dumps(record, ensure_ascii=False, indent=2) + "\n", "utf-8"
+    )
+
+
+def page_message(groups, today, cheer=""):
     counts = " · ".join(f"{n} {len(ps)}" for n, ps in groups.items())
     line = f"\n💬 {cheer}" if cheer else ""
-    send_kakao(token, f"📰 {today} 뉴스 브리핑{line}\n{counts}", url, "브리핑 보기")
+    return f"📰 {today} 뉴스 브리핑{line}\n{counts}"
 
 
 # ── 메인 실행 ────────────────────────────────
@@ -545,6 +590,29 @@ def send_briefing(token, picks, today):
             send_kakao(token, f"{i}️⃣ {p.title}\n📌 {p.lead}", p.link)
 
 
+def deliver(names, send, record=None):
+    """한 사람이 실패해도 나머지에게는 보내고, 보낸 사람을 기록한다."""
+    failed = []
+    for name in names:
+        try:
+            send(get_access_token(name))
+            print(f"[{name}] 전송 완료")
+            if record:
+                record["sent"].append(recipient_id(name))
+        except RuntimeError as e:
+            failed.append(name)
+            print(f"[{name}] {e}")
+    if record and len(failed) < len(names):
+        write_record(record)
+        push_files(f"sent {record['date']}", "sent.json")
+    if failed:
+        sys.exit(f"전송 실패: {', '.join(failed)}")
+
+
+def deliver_page(names, record):
+    deliver(names, lambda token: send_kakao(token, record["text"], record["url"], "브리핑 보기"), record)
+
+
 def main(preview=False, force=False):
     # 설정이 빠졌으면 Claude 비용을 쓰기 전에 멈춘다
     missing = [k for k in ("ANTHROPIC_API_KEY", "KAKAO_REST_KEY") if not os.environ.get(k)]
@@ -553,11 +621,25 @@ def main(preview=False, force=False):
     names = recipients()
     if not names and not preview:
         sys.exit("받는 사람이 없습니다. 먼저 `python news_briefing.py --auth` 를 실행하세요.")
-    # Actions 러너는 UTC 라 한국 날짜로 고정
-    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d")
-    # 예약·외부 트리거가 겹쳐도 하루 한 번만 보낸다
-    if not preview and not force and PAGES_DIR and (Path(PAGES_DIR) / "archive" / f"{today}.html").exists():
-        print(f"{today} 브리핑은 이미 보냈습니다. 건너뜁니다.")
+    now = now_kst()
+    today = now.strftime("%Y-%m-%d")
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and now.hour < SEND_HOUR:
+        print(f"{SEND_HOUR}시 전에 실행된 예약이라 건너뜁니다.")
+        return
+    # 예약·외부 트리거가 겹쳐도 한 사람에게 하루 한 번만 보낸다
+    record = None
+    if not preview and not force and PAGES_DIR:
+        record = read_record(today)
+        if record:
+            names = [n for n in names if recipient_id(n) not in record["sent"]]
+        if (record and not names) or (
+            not record and (Path(PAGES_DIR) / "archive" / f"{today}.html").exists()
+        ):
+            print(f"{today} 브리핑은 이미 보냈습니다. 건너뜁니다.")
+            return
+    if record:
+        print(f"못 받은 {len(names)}명에게 다시 보냅니다.")
+        deliver_page(names, record)
         return
 
     print("뉴스 수집 중...")
@@ -572,26 +654,12 @@ def main(preview=False, force=False):
         print(f"미리보기 저장: {out}")
         return
 
-    url = None
     if PAGES_DIR and PAGES_URL:
-        url = publish_page(render_page(groups, today, cheer), today)
-        print(f"페이지 게시: {url}")
-
-    # 한 사람이 실패해도 나머지에게는 보낸다
-    failed = []
-    for name in names:
-        try:
-            token = get_access_token(name)
-            if url:
-                send_page_briefing(token, groups, url, today, cheer)
-            else:
-                send_briefing(token, picks, today)
-            print(f"[{name}] 전송 완료 ({len(picks)}건)")
-        except RuntimeError as e:
-            failed.append(name)
-            print(f"[{name}] {e}")
-    if failed:
-        sys.exit(f"전송 실패: {', '.join(failed)}")
+        record = publish_page(render_page(groups, today, cheer), today, page_message(groups, today, cheer))
+        print(f"페이지 게시: {record['url']}")
+        deliver_page(names, record)
+    else:
+        deliver(names, lambda token: send_briefing(token, picks, today))
 
 
 def arg(flag):

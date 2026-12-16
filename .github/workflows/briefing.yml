@@ -2,12 +2,12 @@ name: daily-briefing
 
 on:
   schedule:
-    # 정시 실행은 외부 cron(07:00 KST)이 workflow_dispatch 로 맡고, 이건 예비용
+    # 정시 실행은 외부 cron(07:00 KST)이 workflow_dispatch 로 맡고, 이건 못 받은 사람에게 다시 보내는 예비용
     - cron: "17 22 * * *" # 07:17 KST
   workflow_dispatch:
     inputs:
       force:
-        description: "오늘 이미 보냈어도 다시 보내기"
+        description: "오늘 이미 보냈어도 모두에게 다시 보내기"
         type: boolean
         default: false
 
