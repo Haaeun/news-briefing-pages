@@ -1,9 +1,7 @@
 name: daily-briefing
 
 on:
-  schedule:
-    # 정시 실행은 외부 cron(07:00 KST)이 workflow_dispatch 로 맡고, 이건 못 받은 사람에게 다시 보내는 예비용
-    - cron: "17 22 * * *" # 07:17 KST
+  # 정시 발송은 로컬 PC 작업 스케줄러가 맡는다(GitHub 러너 IP 가 카카오에 막히는 일이 있음)
   workflow_dispatch:
     inputs:
       force:
